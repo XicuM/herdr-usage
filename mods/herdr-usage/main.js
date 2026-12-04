@@ -10,6 +10,8 @@
 //   herdr-usage.live.v1     { [source]: { at, value } }   (every online source, agy and amp: asked rarely)
 //   herdr-usage.reading.v1  { [provider]: startedAt }
 //   herdr-usage.ran.v1      { [provider]: when an agent of it was last seen running }, to order the tabs
+//   herdr-usage.history.v1  { [provider]: [[at, weekly percent, resets]] }, eight days, for the daily bars
+//   herdr-usage.insights.v1 { [provider]: { at, data } }, the popup's last seven days, read again after 5 min
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
@@ -20,13 +22,17 @@ const KEY = "herdr-usage.v1";
 const LIVE = "herdr-usage.live.v2";
 const READING = "herdr-usage.reading.v1";
 const RAN = "herdr-usage.ran.v1";
+const HISTORY = "herdr-usage.history.v1";
+const INSIGHT = "herdr-usage.insights.v1";
+/** The last seven days are scanned again when the popup shows them and they're older than this. */
+const INSIGHT_TTL = 5 * 60_000;
 /** A read that started this long ago and never finished (the mod reloaded mid-read) no longer blocks. */
 const READ_TIMEOUT = 60_000;
 
 // Today's lines only, and of those only what's counted: a day of Claude transcripts is megabytes of tool output.
 const CLAUDE_LINES = `find "$1" -maxdepth 4 -type f -name '*.jsonl' -mmin -${u.RECENT_MINUTES} -exec grep -h -F -- "$2" {} + 2>/dev/null | grep -E '"type":"(user|assistant)"' | grep -v '"type":"tool_result"'`;
 // With its file name: a Codex session's tokens are its last total. Its limits may be from before today.
-const CODEX_LINES = `find "$1" -maxdepth 4 -type f -name '*.jsonl' -mmin -${u.RECENT_MINUTES} -exec grep -H -E '"(token_count|user_message|turn_context)"' {} + 2>/dev/null`;
+const CODEX_LINES = `find "$1" -maxdepth 4 -type f -name '*.jsonl' -mmin -${u.RECENT_MINUTES} -exec grep -H -E '"(token_count|user_message|task_started|turn_context)"' {} + 2>/dev/null`;
 // $1 a folder, $2 the files' name, $3 what a line must hold.
 const LINES = `find "$1" -maxdepth 6 -type f -name "$2" -mmin -${u.RECENT_MINUTES} -exec grep -h -F -- "$3" {} + 2>/dev/null`;
 // Pi keeps its sessions for longer than a day: its messages carry their own timestamps, so read eight days.
@@ -41,7 +47,7 @@ const read = (path) => readTextFile(path).catch(() => null);
 const H = (path) => `${home()}/${path}`;
 const run = (cmd, args, timeout = 20_000, cwd) => exec(cmd, args, { timeout, cwd }).then((r) => (r.code === 0 ? r.stdout : null)).catch(() => null);
 // A helper in this mod's installed copy, since a mod's own folder isn't its working directory.
-const runHelper = (name, timeout = 20_000) => run("sh", [`${appHome()}/mods/herdr-usage/helpers/${name}`], timeout);
+const runHelper = (name, args = [], timeout = 20_000) => run("sh", [`${appHome()}/mods/herdr-usage/helpers/${name}`, ...args], timeout);
 // sh's own exit code isn't the point here (grep finding nothing is 1): only what it printed.
 const lines = (script, args) => exec("sh", ["-c", script, "herdr-usage", ...args], { timeout: 20_000 })
   .then((r) => r.stdout.split("\n").filter(Boolean)).catch(() => []);
@@ -348,8 +354,9 @@ const rowsFor = (prov) => {
   return Math.max(entry ? 1 : (u.ROWS[prov] ?? 1), actual);
 };
 
-/** Today's and the week's lines a provider's tab shows. */
+/** Today's and the week's lines a provider's tab shows: none where the insights' daily bars say it. */
 const infoLinesFor = (prov) => {
+  if (u.INSIGHTS.includes(prov)) return 0;
   const entry = shared(KEY)?.[prov];
   // A tab that hasn't been read yet may still grow two lines when it is picked.
   if (!entry) return prov === "opencode" || prov === "pi" || prov === "openrouter" ? 2 : 1;
@@ -370,6 +377,20 @@ const ROW = 46;
 const INFO_ROW = 22;
 const INFO_DIVIDER = 9;
 
+/** The insights under a provider's limits, every part fixed so the popup can be sized before it opens: three
+ *  sections, each after a 9px divider, with 8px above and below and a 24px heading. The daily bars are 64px, 4px
+ *  clear of three 16px label lines; where the money went has a 20px line and three 28px rows; the costliest
+ *  sessions three 24px rows. */
+const PAD = 8;
+const HEAD = 24;
+const BARS = 64;
+const LABEL = 16;
+const INPUT_ROW = 28;
+const SESSION_ROW = 24;
+const INSIGHT_HEIGHT = 3 * (INFO_DIVIDER + 2 * PAD + HEAD) + (BARS + 4 + 3 * LABEL) + (20 + 3 * INPUT_ROW) + 3 * SESSION_ROW;
+/** The popup's width when a tab has insights: room for seven day columns and a row's detail. */
+const INSIGHT_WIDTH = 480;
+
 /** The layout block this mod sits in. It sizes it to its text, so it reads as part of the status bar. */
 const BLOCK = "herdr-usage";
 
@@ -378,8 +399,12 @@ export default class Usage extends View {
     this.sheetFor = props()?.sheet ?? null;
     if (checking()) return;
     if (this.sheetFor) {
-      // Redraw as the bar's reads land in shared state: the popup has no reads of its own to wait on.
-      cx.timer.every(2_000, (cx) => cx.notify());
+      // Redraw as the bar's reads land in shared state; and scan the open tab's last seven days when they're old.
+      this.scan(this.sheetFor, cx);
+      cx.timer.every(2_000, (cx) => {
+        this.scan(this.sheetFor, cx);
+        cx.notify();
+      });
       return;
     }
     // The installed agents' providers, for the popup's dimmed tabs, known before it opens so it can be sized
@@ -431,7 +456,30 @@ export default class Usage extends View {
       const failed = !fresh || (!fresh.spend && !fresh.limits?.length && Boolean(all[p]?.limitsAt));
       const entry = { ...merged, failed, ...(error && { error }) };
       setShared(KEY, { ...all, [p]: entry });
+      // The weekly share as it stands, kept for the popup's daily bars when it says something new.
+      const history = shared(HISTORY) ?? {};
+      const kept = u.addReading(history[p], u.weeklyReading(fresh?.limits));
+      if (kept !== history[p]) setShared(HISTORY, { ...history, [p]: kept });
       setShared(READING, { ...shared(READING), [p]: 0 });
+    });
+  }
+
+  // A provider's last seven days from its transcripts (helpers/turns.sh), when they're over INSIGHT_TTL old. One
+  // scan at a time: a week of Claude transcripts is about a second of awk.
+  scan(p, cx) {
+    if (!u.INSIGHTS.includes(p) || this.scanning) return;
+    if (Date.now() - (shared(INSIGHT)?.[p]?.at ?? 0) < INSIGHT_TTL) return;
+    this.scanning = true;
+    cx.spawn(async () => {
+      let data = null;
+      try {
+        const text = await runHelper("turns.sh", [p], 60_000);
+        data = text == null ? null : u.insights(text, shared(HISTORY)?.[p] ?? []);
+      } catch (e) {
+        console.log(`herdr-usage: insights ${p}: ${e}`);
+      }
+      setShared(INSIGHT, { ...shared(INSIGHT), [p]: { at: Date.now(), data } });
+      this.scanning = false;
     });
   }
 
@@ -509,13 +557,16 @@ export default class Usage extends View {
   // tab in one row, 2px apart, and never drops below the room a tab's limits need.
   open(p) {
     const tabs = tabsFor(this.installed);
-    const rows = Math.max(...tabs.map((x) => rowsFor(x.p)), 1);
     const reset = tabs.some((x) => u.shown(shared(KEY)?.[x.p], x.p)?.reset_note) ? 37 : 0;
-    const info = Math.max(...tabs.map((x) => infoLinesFor(x.p)), 0);
-    const infoHeight = info ? INFO_DIVIDER + INFO_ROW * info : 0;
+    // A tab's body: its rows, then its insights or its today/week lines.
+    const body = (x) => {
+      const info = infoLinesFor(x.p);
+      return ROW * rowsFor(x.p) + (u.INSIGHTS.includes(x.p) ? INSIGHT_HEIGHT : info ? INFO_DIVIDER + INFO_ROW * info : 0);
+    };
     const tabsHeight = tabs.length > 1 ? INFO_DIVIDER + 31 : 0;
-    const height = 10 + 24 + ROW * rows + reset + infoHeight + tabsHeight;
-    const width = Math.max(280, 10 + tabs.reduce((n, x) => n + tabWidth(x), 0) + 2 * Math.max(tabs.length - 1, 0));
+    const height = 10 + 24 + Math.max(...tabs.map(body), ROW) + reset + tabsHeight;
+    const least = tabs.some((x) => u.INSIGHTS.includes(x.p)) ? INSIGHT_WIDTH : 280;
+    const width = Math.max(least, 10 + tabs.reduce((n, x) => n + tabWidth(x), 0) + 2 * Math.max(tabs.length - 1, 0));
     openOverlay({ mod: "herdr-usage", kind: "popup", width, height, props: { sheet: p, installed: this.installed } });
   }
 
@@ -563,7 +614,9 @@ export default class Usage extends View {
       us?.week_cost > 0 && `$${us.week_cost.toFixed(2)}`,
       us?.month_cost > 0 && `month $${us.month_cost.toFixed(2)}`,
     ].filter(Boolean);
-    const info = [today.length ? `Today: ${today.join(" · ")}` : null, week.length ? `7 days: ${week.join(" · ")}` : null].filter(Boolean);
+    // A provider with insights has its days in the daily bars instead.
+    const info = u.INSIGHTS.includes(p) ? []
+      : [today.length ? `Today: ${today.join(" · ")}` : null, week.length ? `7 days: ${week.join(" · ")}` : null].filter(Boolean);
     const age = entry?.failed && entry.limitsAt ? u.ago(entry.limitsAt) : entry?.at ? u.ago(entry.at) : null;
     const state = entry?.failed ? `last good reading ${age}` : age ? `updated ${age}` : null;
     const tab = tabs.find((x) => x.p === p);
@@ -581,6 +634,7 @@ export default class Usage extends View {
       .on_click((_e, cx) => {
         this.sheetFor = x.p;
         this.read(x.p, cx);
+        this.scan(x.p, cx);
         cx.notify();
       })
       .child(div().when(x.dim && x.p !== p, (el) => el.opacity(0.4))
@@ -605,8 +659,93 @@ export default class Usage extends View {
         .when(Boolean(us?.reset_note), (el) => el.child(divider()).child(h_flex().px(8).h(28).items_center().text_size(11).text_color(t.dim).child(us.reset_note)))
         .when(info.length > 0, (el) => el.child(divider()).child(v_flex().flex_none()
           .children(info.map((line) => h_flex().h(INFO_ROW).px(8).items_center()
-            .child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(line)))))))
+            .child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(line))))))
+        .when(u.INSIGHTS.includes(p), (el) => el.children(this.insights(t, p, divider))))
       // One tab per provider, at the bottom: the running ones, then the other installed agents', dimmed.
       .when(tabs.length > 1, (el) => el.child(divider()).child(tabRow(tabs)));
+  }
+  // The last seven days under the limits, INSIGHT_HEIGHT tall whatever they hold: each day's share of the weekly
+  // limit (or its tokens, until two days have readings), what each day cost, where the money went, and the costliest sessions.
+  insights(t, p, divider) {
+    const d = shared(INSIGHT)?.[p]?.data;
+    const small = (text, color = t.dim) => div().min_w(0).truncate().text_size(11).text_color(color).child(text);
+    const section = (title, right, children) => v_flex().py(PAD).flex_none()
+      .child(h_flex().h(HEAD).px(8).items_center().justify_between()
+        .child(div().text_size(11.5).font_semibold().text_color(t.muted).child(title))
+        .when(Boolean(right), (el) => el.child(small(right))))
+      .children(children);
+    const empty = d && !d.sessions.length && d.days.every((x) => !x.tokens && !x.prompts);
+    if (!d || empty) {
+      const text = shared(INSIGHT)?.[p] && !d ? "Couldn't read the transcripts." : empty ? "No sessions in the last 7 days." : "Reading the last 7 days…";
+      return [divider(), h_flex().h(INSIGHT_HEIGHT - INFO_DIVIDER).px(8).items_center().justify_center().flex_none().child(small(text))];
+    }
+    // The daily bars: the share of the weekly limit each day took, once two days have readings (one day alone is a
+    // lone bar); else its cost at API prices; else its tokens. Today is last, brighter.
+    const mode = d.days.filter((x) => x.pct != null).length >= 2 ? "pct" : d.usd > 0 ? "usd" : "tokens";
+    const value = (x) => (mode === "pct" ? x.pct : mode === "usd" ? x.usd : x.tokens);
+    const most = Math.max(...d.days.map((x) => value(x) ?? 0), mode === "pct" ? 1 : mode === "usd" ? 0.01 : 1000);
+    const last = d.days.length - 1;
+    const today = d.days[last];
+    const columns = (f, h) => h_flex().h(h).px(8).gap(10).flex_none()
+      .children(d.days.map((x, i) => h_flex().flex_1().min_w(0).justify_center().items_center().child(f(x, i))));
+    const bars = h_flex().h(BARS).mb(4).px(8).gap(10).items_end().flex_none().children(d.days.map((x, i) => {
+      const v = value(x);
+      const h = v > 0 ? Math.max(2, Math.round((v / most) * BARS)) : 0;
+      return v_flex().flex_1().min_w(0).h_full().justify_end()
+        .child(div().w_full().h(h).rounded(3).bg(i === last ? t.foreground : t.muted).opacity(i === last ? 0.9 : 0.45));
+    }));
+    const first = (x) => (mode === "pct" ? (x.pct == null ? "–" : `${Math.round(x.pct)}%`) : mode === "usd" ? u.money(x.usd) : u.formatTokens(x.tokens));
+    const third = (x) => (mode === "pct" ? (d.usd > 0 ? u.money(x.usd) : u.formatTokens(x.tokens))
+      : mode === "usd" ? (x.prompts ? `${u.money(x.usd / x.prompts)}/pr.` : "") : `${x.prompts} pr.`);
+    const percent = (x) => (x > 0 && x < 0.1 ? `${(x * 100).toFixed(1)}%` : `${Math.round(x * 100)}%`);
+    const share = (part) => (d.usd ? part / d.usd : 0);
+    // Where the money went: three costs to act on, each its share of the week's cost as a bar and a number.
+    const row = (label, x, detail) => h_flex().h(INPUT_ROW).px(8).gap(10).items_center().flex_none()
+      .child(div().w(130).flex_none().truncate().text_color(t.foreground).child(label))
+      .child(div().flex_1().min_w(24).h(3).rounded(2).bg(t.border)
+        .child(div().h_full().rounded(2).bg(t.muted).w(`${Math.round(Math.min(x, 1) * 100)}%`)))
+      .child(h_flex().w(40).flex_none().justify_end().child(small(percent(x), t.muted)))
+      .child(div().w(160).flex_none().child(small(detail)));
+    const priced = d.usd > 0;
+    const paid = [
+      d.parts.read > 0 && `cache reads ${u.money(d.parts.read)}`,
+      d.parts.write > 0 && `writes ${u.money(d.parts.write)}`,
+      d.parts.out > 0 && `output ${u.money(d.parts.out)}`,
+      d.parts.input >= 0.01 && `input ${u.money(d.parts.input)}`,
+      d.parts.recorded > 0 && `${u.money(d.parts.recorded)} as the agent recorded it`,
+      d.unpriced.calls > 0 && `${d.unpriced.calls} calls unpriced (${u.formatTokens(d.unpriced.tokens)} tokens)`,
+    ].filter(Boolean).join(" · ");
+    const none = d.agg ? "not recorded" : priced ? "none" : "no prices";
+    const tools = d.tool.top.slice(0, 2).map((x) => `${x.name} ${u.money(x.usd)}`).join(" · ");
+    const session = (s) => h_flex().h(SESSION_ROW).px(8).gap(10).items_center().flex_none()
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(s.project || "—"))
+      .child(div().w(28).flex_none().child(small(u.weekday(s.day))))
+      .child(h_flex().w(64).flex_none().justify_end().child(small(`${s.turns} calls`)))
+      .child(h_flex().w(44).flex_none().justify_end().child(small(s.usd == null ? u.formatTokens(s.tokens) : u.money(s.usd), t.muted)))
+      .child(h_flex().w(72).flex_none().justify_end().child(small(`${u.formatTokens(s.context)} ctx`)))
+      .child(h_flex().w(88).flex_none().justify_end().child(small(s.compactions ? `${s.compactions} compaction${s.compactions === 1 ? "" : "s"}` : "")));
+    const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+    return [
+      divider(),
+      section(mode === "pct" ? "Weekly limit used per day" : mode === "usd" ? "Cost per day at API prices" : "Tokens per day",
+        `${plural(today.prompts, "prompt")} today`, [
+          bars,
+          columns((x, i) => small(first(x), i === last ? t.foreground : t.muted), LABEL),
+          columns((x, i) => small(i === last ? "Today" : u.weekday(x.d)), LABEL),
+          columns((x) => small(third(x)), LABEL),
+        ]),
+      divider(),
+      section("Where the money went · 7 days", priced ? `${u.money(d.usd)} at API prices` : null, [
+        h_flex().h(20).px(8).items_center().flex_none().child(small(paid || "No prices for these models.")),
+        row(`Contexts over ${u.LONG_CONTEXT / 1000}k`, share(d.long.usd), d.agg ? "not recorded" : priced ? plural(d.long.calls, "call") : none),
+        row("Tool output", share(d.tool.usd), d.agg || !priced ? none : tools || "none"),
+        row("Cache misses", share(d.miss.usd), d.agg ? "not recorded" : `${d.miss.idle} after idle · ${d.miss.rewritten} rewritten`),
+      ]),
+      divider(),
+      section(priced ? "Costliest sessions" : "Heaviest sessions", null, [
+        ...d.sessions.map(session),
+        ...(d.sessions.length < 3 ? [div().h(SESSION_ROW * (3 - d.sessions.length)).flex_none()] : []),
+      ]),
+    ];
   }
 }

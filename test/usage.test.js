@@ -350,3 +350,160 @@ test("Pi tokens and prompts come from its own messages, today and over 7 days", 
   assert.deepEqual(u.usage({ plan: "Pi", limits: [], tokens: 18, prompts: 1, week_tokens: 138, week_prompts: 1, spend: true }),
     { tier_label: "Pi", limits: [], today_tokens: 18, today_prompts: 1, week_tokens: 138, week_prompts: 1, spend: true });
 });
+
+// --- Insights ------------------------------------------------------------------------------
+
+// Opus 5.5: $4 per million fresh input, $0.20 cached, $20 output.
+const T = (session, id, time, fresh, read, out, tools = [], { project = "/p/app", model = "claude-opus-5-5", cost = "" } = {}) =>
+  ["T", session, id, time, model, fresh, read, out, project, tools.join("\x1f"), 0, 0, cost].join("\t");
+const at = (h, m = 0) => `${today}T${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:00.000Z`;
+const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} ≠ ${b}`);
+const M = 1e-6;
+
+test("insights merge a reply's lines, price them, and cost misses and the tool output re-read after it", () => {
+  const text = [
+    T("s", "a", at(9), 30_000, 0, 100, ["Bash make sim"]),
+    T("s", "a", at(9), 30_000, 0, 200),                  // the same reply, another block: one call
+    T("s", "b", at(9, 1), 10_000, 30_000, 100),           // the sim's output: 10k more context
+    T("s", "c", at(9, 2), 100, 40_000, 100),              // re-reads it
+    T("s", "d", at(9, 30), 40_000, 0, 100),               // 28 min later: the whole context again, uncached
+    "P\ts\t" + at(9),
+  ].join("\n");
+  const r = u.insights(text, [], Date.parse(at(10)));
+  assert.equal(r.days[6].prompts, 1);
+  assert.equal(r.days[6].tokens, 30_000 + 200 + 10_000 + 100 + 100 + 100 + 40_000 + 100);
+  const fresh = 30_000 + 10_000 + 100 + 40_000, read = 30_000 + 40_000, out = 200 + 100 + 100 + 100;
+  near(r.usd, fresh * 4 * M + read * 0.2 * M + out * 20 * M);
+  near(r.parts.read, read * 0.2 * M);
+  near(r.days[6].usd, r.usd);
+  // The resent 40k cost the fresh price where the cached one would have done.
+  assert.equal(r.miss.idle, 1);
+  near(r.miss.usd, 40_000 * 3.8 * M);
+  // 9.8k came in after `make sim` (10k growth less the 200 the reply wrote), then was read by the next two calls.
+  assert.equal(r.tool.top.length, 1);
+  assert.equal(r.tool.top[0].name, "Bash");
+  near(r.tool.usd, 9_800 * 4 * M + 2 * 9_800 * 0.2 * M);
+  assert.deepEqual({ ...r.sessions[0], usd: 0 }, { project: "app", day: today, turns: 4, tokens: 80_600, usd: 0, context: 37_525, compactions: 0 });
+  near(r.sessions[0].usd, r.usd);
+  assert.deepEqual(r.long, { usd: 0, calls: 0 });
+});
+
+test("a compaction drops the tool output it carried", () => {
+  const text = [
+    T("s", "a", at(9), 30_000, 0, 0, ["Read /x/big.log"]),
+    T("s", "b", at(9, 1), 20_000, 30_000, 0),
+    T("s", "c", at(9, 2), 100, 50_000, 0),                // re-reads the log once
+    T("s", "d", at(9, 3), 5_000, 0, 0),                   // context fell by over half: compacted
+    T("s", "e", at(9, 4), 100, 5_000, 0),                 // the log is gone
+  ].join("\n");
+  const r = u.insights(text, [], Date.parse(at(10)));
+  assert.equal(r.sessions[0].compactions, 1);
+  near(r.tool.usd, 20_000 * 4 * M + 20_000 * 0.2 * M);
+});
+
+test("aggregated calls (Grok) keep the cost they recorded, with no misses or tool output", () => {
+  const text = [T("g", "*", at(9), 50_000, 0, 10, ["read_file /a"], { model: "grok-x", cost: 0.25 }),
+    T("g", "*", at(9, 30), 50_000, 0, 10, [], { model: "grok-x", cost: 0.5 })].join("\n");
+  const r = u.insights(text, [], Date.parse(at(10)));
+  assert.equal(r.agg, true);
+  near(r.usd, 0.75);
+  near(r.parts.recorded, 0.75);
+  assert.deepEqual(r.miss, { usd: 0, idle: 0, rewritten: 0 });
+  assert.equal(r.tool.usd, 0);
+});
+
+test("a model without a price is counted, not priced", () => {
+  const r = u.insights(T("s", "a", at(9), 1_000, 500, 10, [], { model: "codex-auto-review" }), [], Date.parse(at(10)));
+  assert.equal(r.usd, 0);
+  assert.deepEqual(r.unpriced, { calls: 1, tokens: 1_510 });
+  assert.equal(r.sessions[0].usd, null);
+});
+
+test("prices: model names, cache writes, long contexts, recorded cost", () => {
+  assert.equal(u.priceOf("Gemini 4 Hydrogen (Medium)"), u.PRICES["gemini-4-hydrogen"]);
+  assert.equal(u.priceOf("Claude Sonnet 5.5 (Thinking)"), u.PRICES["claude-sonnet-5-5"]);
+  assert.equal(u.priceOf("gpt-6.1-sol"), u.PRICES["gpt-6.1-sol"]);
+  assert.equal(u.priceOf("codex-auto-review"), null);
+  // Claude: a 5-minute cache write is 1.25× input, a 1-hour one 2×.
+  const c = u.callCost({ model: "claude-opus-5-5", fresh: 3_000, write: 3_000, write1h: 1_000, read: 0, out: 0, cost: 0 });
+  near(c.parts.write, (2_000 * 1.25 + 1_000 * 2) * 4 * M);
+  near(c.fresh, c.usd / 3_000);
+  // OpenAI: over 272K the whole call is at the long rates.
+  const long = u.callCost({ model: "gpt-6.1-sol", fresh: 100_000, write: 0, write1h: 0, read: 200_000, out: 1_000, cost: 0 });
+  near(long.usd, 100_000 * 4 * M + 200_000 * 0.2 * M + 1_000 * 15 * M);
+  assert.equal(u.callCost({ model: "x", cost: 0.3 }).usd, 0.3);
+  assert.equal(u.money(93.4), "$93");
+  assert.equal(u.money(4.84), "$4.8");
+  assert.equal(u.money(0.333), "$0.33");
+  assert.equal(u.money(2.01), "$2");
+});
+
+test("daily share counts rises over the window's highest reading, and a seen reset in full", () => {
+  const day = (n, h = 12) => Date.parse(`2026-11-0${n}T${String(h).padStart(2, "0")}:00:00Z`);
+  const days = ["2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05"];
+  const w1 = day(5, 9), w2 = w1 + 7 * 86_400_000;
+  assert.deepEqual(u.dailyShare([
+    [day(2), 40, w1],          // the first reading: a baseline
+    [day(2, 14), 45, w1 + 30], // the same window, its reset a few seconds off
+    [day(3), 43, w1],          // a sub-agent's older copy: no rise
+    [day(3, 13), 60, w1],
+    [day(5, 10), 8, w2],       // after the reset: all of it
+    [day(5, 11), 30, w1],      // the old window again: ignored
+  ], days), [5, 15, null, 8]);
+});
+
+test("a weekly reading is kept only when it says something new", () => {
+  const limits = [
+    { label: "Session (5-hour)", percent: 0.2, resets_at: "2099-01-01T00:00:00Z", duration_s: 18_000 },
+    { label: "Weekly · Opus", percent: 0.9, resets_at: "2099-01-01T00:00:00Z", duration_s: 604_800 },
+    { label: "Weekly (7-day)", percent: 0.413, resets_at: "2099-01-01T00:00:00Z", duration_s: 604_800 },
+  ];
+  const r = u.weeklyReading(limits, 1000);
+  assert.deepEqual(r, [1000, 41.3, Date.parse("2099-01-01T00:00:00Z")]);
+  const list = u.addReading(undefined, r, 1000);
+  assert.deepEqual(list, [r]);
+  assert.equal(u.addReading(list, [2000, 41.3, r[2]], 2000), list);
+  assert.equal(u.addReading(undefined, null), undefined);
+  assert.equal(u.addReading(list, [3000, 42, r[2]], 3000).length, 2);
+});
+
+test("turns.sh reads Claude and Codex logs into calls, prompts and readings", async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync } = await import("node:fs");
+  const { execFileSync } = await import("node:child_process");
+  const home = mkdtempSync(`${(await import("node:os")).tmpdir()}/turns-`);
+  mkdirSync(`${home}/.claude/projects/p`, { recursive: true });
+  writeFileSync(`${home}/.claude/projects/p/s.jsonl`, lines([
+    { type: "user", timestamp: at(9), cwd: "/w/app", message: { content: "go" } },
+    { type: "assistant", timestamp: at(9, 1), cwd: "/w/app", message: { id: "msg_1", model: "claude-x", content: [{ type: "tool_use", id: "toolu_1", name: "Bash", input: { command: 'cd /w/app && grep -n "a b" x.sv' } }],
+      usage: { input_tokens: 5, cache_creation_input_tokens: 100, cache_read_input_tokens: 2000, output_tokens: 30, cache_creation: { ephemeral_1h_input_tokens: 100 } } } },
+    { type: "user", timestamp: at(9, 1), message: { content: [{ type: "tool_result" }] } },
+  ]).join("\n"));
+  mkdirSync(`${home}/.codex/sessions/2026`, { recursive: true });
+  writeFileSync(`${home}/.codex/sessions/2026/r.jsonl`, lines([
+    { timestamp: at(9), type: "turn_context", payload: { cwd: "/w/x", model: "gpt-x" } },
+    { timestamp: at(9), type: "event_msg", payload: { type: "task_started" } },
+    { timestamp: at(9), type: "response_item", payload: { type: "function_call", name: "exec", arguments: JSON.stringify({ cmd: "cat big.log" }) } },
+    { timestamp: at(9, 1), type: "event_msg", payload: { type: "token_count",
+      info: { total_token_usage: { total_tokens: 900 }, last_token_usage: { input_tokens: 800, cached_input_tokens: 600, output_tokens: 100 } },
+      rate_limits: { primary: { used_percent: 3.0, window_minutes: 300, resets_at: 1 }, secondary: { used_percent: 41.5, window_minutes: 10080, resets_at: 1793776099 } } } },
+  ]).join("\n"));
+  const run = (p) => execFileSync("sh", ["mods/herdr-usage/helpers/turns.sh", p], { env: { ...process.env, HOME: home }, encoding: "utf8" })
+    .split("\n").filter(Boolean).sort();
+  assert.deepEqual(run("claude"), [
+    `P\t${home}/.claude/projects/p/s.jsonl\t${at(9)}`,
+    `T\t${home}/.claude/projects/p/s.jsonl\tmsg_1\t${at(9, 1)}\tclaude-x\t105\t2000\t30\t/w/app\tBash grep -n "a b" x.sv\t100\t100\t`,
+  ]);
+  assert.deepEqual(run("codex"), [
+    `L\t${at(9, 1)}\t41.5\t1793776099`,
+    `P\t${home}/.codex/sessions/2026/r.jsonl\t${at(9)}`,
+    `T\t${home}/.codex/sessions/2026/r.jsonl\t\t${at(9, 1)}\tgpt-x\t200\t600\t100\t/w/x\texec cat big.log\t0\t0\t`,
+  ]);
+});
+
+test("a tool is named by its command, or a path by its file name", () => {
+  assert.equal(u.toolName("Read xicu/.config/hypr/looknfeel.lua"), "Read looknfeel.lua");
+  assert.equal(u.toolName("Read /a/b/"), "Read b");
+  assert.equal(u.toolName("Bash F=/home/x/projects/"), "F=/home/x/projects/");
+  assert.equal(u.toolName("Bash make sim"), "make sim");
+  assert.equal(u.toolName("Skill"), "Skill");
+});

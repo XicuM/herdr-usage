@@ -1,6 +1,6 @@
 # Herdr Usage
 
-How much quota is left on each AI account your running agents use, at the right end of Herdr's status bar: the agent's icon and each window's share left ("5h 62% · 7d 17%"), coloured as it runs out. Click a provider for a popup with every limit, when it resets, paid credit past the limits, and today's and the week's tokens, prompts and spend, with a tab for every installed agent's account.
+How much quota is left on each AI account your running agents use, at the right end of Herdr's status bar: the agent's icon and each window's share left ("5h 62% · 7d 17%"), coloured as it runs out. Click a provider for a popup with every limit, when it resets, paid credit past the limits, and the last seven days: how much of the weekly limit each day used, what it cost at API prices, where the money went (long contexts, tool output, cache misses) and the costliest sessions, with a tab for every installed agent's account.
 
 It covers Claude, Codex, Antigravity/Gemini, Grok, OpenCode Go, Copilot, Cursor, OpenRouter, DeepSeek, Pi and Amp, and reads their usage itself, with no server or companion app.
 
@@ -28,7 +28,8 @@ The mod sizes its own block to its text. Copy the mod, don't symlink it: Herdr w
 - **The bar**: one group per provider of the agents running now, in the agents' order. Several agents on one account share one group. Each limit is a short label and the percent **left**. The share is green below 75% used, amber from 75%, red from 90%. Amber and red also add the time to reset (`· 2d 10h`).
 - **Honest states**: a provider that fails keeps its last good reading, dimmed, with `!` and its age. A window whose reset time has passed shows `—`, never a guessed 0%. A reading over 15 minutes old is dimmed.
 - **The popup**: flat like Herdr's menus. The provider's name is in larger, lighter text with its icon, beside its plan and the reading's age. Every limit has its label, detail, reset and share left, with a bar. Extra usage and credits get a row without a bar. Antigravity's Claude and GPT tiers are one row. A reset line appears when Claude or Codex offers a usage-limit reset. At the bottom, one tab per provider: the running ones first, then the other installed agents', dimmed and read when picked. Tabs wrap onto another row instead of being cropped.
-- **Today's and the week's spend**: two lines, `Today: 1.2M tokens · 51 prompts · $3.40` and `7 days: 4.5M tokens · 510 prompts`, where the source records it. OpenCode and Pi show tokens over seven days; OpenRouter adds week and month dollars.
+- **Insights**, for Claude, Codex, Grok, OpenCode and Antigravity: the last seven days under the limits. Daily bars show how much of the weekly limit each day used (Codex from its logs; the others from readings kept from now on), or each day's cost at API prices, with today's prompts. **Where the money went** prices every call by model and token type (fresh input, cache writes, cache reads, output) and shows the share of the week's cost spent on contexts over 200k, on tool output (its first read and every re-read until a compaction, naming the costliest tools) and on cache misses (after idle or rewritten). Claude, Codex and Antigravity are priced from Anthropic's, OpenAI's and Google's API price lists; Grok and OpenCode use the cost they record. **Costliest sessions** lists the top three, with their average context and compactions.
+- **Today's and the week's spend** (providers without insights): two lines, `Today: 1.2M tokens · 51 prompts · $3.40` and `7 days: 4.5M tokens · 510 prompts`, where the source records it. OpenCode and Pi show tokens over seven days; OpenRouter adds week and month dollars.
 - **Spend-only providers**: OpenCode without a Go key and Pi have no limits; the bar shows `today 240k` and the popup shows today and the week.
 
 ## Providers
@@ -54,7 +55,8 @@ The mod sizes its own block to its text. Copy the mod, don't symlink it: Herdr w
 - `curl`-equivalent `fetch` requests to the usage endpoints above, at most every 5 minutes (Anthropic's fallback every 2 minutes).
 - `sh`, `find`, `grep` and `sqlite3` to read transcripts and local databases read-only. `sqlite3` is always `-readonly`, so it never creates an empty `opencode.db`.
 - `agy` every 5 minutes while Antigravity is running, from `/`, so no project's MCP servers or instructions load. `amp usage` every 5 minutes. `gh auth token` only when no Copilot token file exists.
-- It reads the agents' transcripts and local databases, but passes on numbers only (counts, tokens, times, model ids).
+- `helpers/turns.sh` when a popup tab with insights is shown, at most every 5 minutes: `awk` over the last eight days of transcripts (`sqlite3 -readonly` for OpenCode), about a second for a week of Claude.
+- It reads the agents' transcripts and local databases, but passes on numbers only (counts, tokens, times, model ids), plus project folder names and the first words of tool commands for the insights.
 - Environment overrides: `HERDR_USAGE_CLAUDE_BIN`, `HERDR_USAGE_CODEX_BIN`, `HERDR_USAGE_OPENCODE_GO_KEY`, `HERDR_USAGE_OPENCODE_GO_ORG`, `HERDR_USAGE_OPENCODE_GO_AUTH`.
 
 Note: `get_usage` and `account/rateLimits/read` are internal interfaces, and several fallback endpoints are undocumented. They can change without notice. The CLI path is used first where it works.
@@ -67,7 +69,7 @@ herdr-app check mods/herdr-usage
 rsync -a --delete mods/herdr-usage/ ~/.config/herdr-app/mods/herdr-usage/
 ```
 
-`mods/herdr-usage/usage.js` is pure parsing and display rules, with no Herdr imports, so `node --test` covers it. `main.js` reads the sources and draws. The CLI helpers are in `mods/herdr-usage/helpers/`.
+`mods/herdr-usage/usage.js` is pure parsing and display rules, with no Herdr imports, so `node --test` covers it. `main.js` reads the sources and draws. The CLI helpers and the transcript extractor (`turns.sh`) are in `mods/herdr-usage/helpers/`.
 
 [RECIPE.md](RECIPE.md) is the full behaviour and design brief.
 

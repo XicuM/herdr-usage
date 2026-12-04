@@ -238,7 +238,7 @@ export function codexStats(entries, today) {
         if (!seen || seen.at < time) logGroups.set(id, { at: time, group: { limit_name: rl.limit_name ?? rl.limitName, primary: rl.primary, secondary: rl.secondary } });
         if (rl.credits) logCredits = rl.credits;
       }
-    } else if (entry.type === "event_msg" && p.type === "user_message" && time.startsWith(today)) {
+    } else if (entry.type === "event_msg" && (p.type === "user_message" || p.type === "task_started") && time.startsWith(today)) {
       prompts++;
     } else if (entry.type === "turn_context" && typeof p.model === "string" && (model === null || modelAt < time)) {
       model = p.model;
@@ -732,6 +732,246 @@ export function piStats(lines, today, weekStart) {
   }
   return { today_tokens, today_prompts, week_tokens, week_prompts, model };
 }
+
+// --- Insights: where the money went --------------------------------------------------------
+
+/** The providers whose transcripts record every model call's tokens, so the popup can show insights. */
+export const INSIGHTS = ["claude", "codex", "grok", "opencode", "antigravity"];
+/** A call whose context is over this many tokens is a long one. */
+export const LONG_CONTEXT = 200_000;
+const DAY = 86_400_000;
+const WEEK = 7 * DAY;
+const SAME_WINDOW = 3_600_000;
+/** How long a prompt cache lives: Anthropic's 1-hour cache when the call before wrote to it, else 5 minutes. */
+const cacheLife = (call) => (call.write1h > 0 ? 3_600_000 : 300_000);
+
+/** API prices, USD per 1M tokens, from Anthropic's model table, OpenAI's and Google's pricing pages (read
+ *  2026-12-04): [input, cache read, output], and the rates for a whole call over `over` input tokens. Anthropic
+ *  charges a cache write 1.25× input (5-minute cache) or 2× (1-hour); OpenAI and Google don't charge writes.
+ *  Claude Code, Codex and Antigravity record no cost, so they're priced here; Grok and OpenCode record their own.
+ *  Haiku 5.5's and Sonnet 4.6's cache reads aren't printed: 0.1× input, Anthropic's usual. A model not listed
+ *  (codex-auto-review, retired Gemini Flash models) is unpriced, never $0. */
+export const PRICES = {
+  "claude-fable-5-2": [8, 0.2, 40],
+  "claude-opus-5-5": [4, 0.2, 20],
+  "claude-sonnet-5-5": [2, 0.1, 10],
+  "claude-haiku-5-5": [0.1, 0.01, 0.5, { over: 100_000, rates: [0.5, 0.05, 2.5] }],
+  "claude-sonnet-4-6": [3, 0.3, 15],
+  "gpt-6.1-sol": [2, 0.1, 10, { over: 272_000, rates: [4, 0.2, 15] }],
+  "gpt-6-luna": [0.1, 0.01, 0.5, { over: 272_000, rates: [0.2, 0.02, 0.75] }],
+  "gpt-6.1-terra": [1, 0.05, 5, { over: 272_000, rates: [2, 0.1, 7.5] }],
+  "gpt-6-astra": [10, 1, 50, { over: 272_000, rates: [20, 2, 75] }],
+  "gemini-4-hydrogen": [1.5, 0.075, 7.5],
+  "gemini-4-neon": [3, 0.15, 15],
+  "gemini-4-carbon": [4, 0.2, 20],
+};
+
+/** A model's price row: its id ("claude-opus-5-5"), or Antigravity's display name ("Gemini 4 Hydrogen (Medium)",
+ *  "Claude Sonnet 4.6 (Thinking)"), whose effort or thinking in brackets doesn't change the price. */
+export function priceOf(model) {
+  const key = String(model ?? "").toLowerCase().replace(/\(.*?\)|\[.*?\]/g, "").trim().replace(/\s+/g, "-");
+  return PRICES[key] ?? PRICES[key.replace(/\./g, "-")] ?? null;
+}
+
+/** One call's cost in USD, split into fresh input, cache writes, cache reads and output; the cost the agent
+ *  recorded, unsplit; or null when its model has no price. Also the price of one fresh and one cached token. */
+export function callCost(c) {
+  if (c.cost > 0) return { usd: c.cost, parts: null, fresh: 0, read: 0 };
+  const row = priceOf(c.model);
+  if (!row) return null;
+  const [i, r, o] = row[3] && c.fresh + c.read > row[3].over ? row[3].rates : row;
+  const writes = String(c.model).toLowerCase().includes("claude") ? (c.write - c.write1h) * 1.25 + c.write1h * 2 : c.write;
+  const parts = { input: (c.fresh - c.write) * i / 1e6, write: writes * i / 1e6, read: c.read * r / 1e6, out: c.out * o / 1e6 };
+  const usd = parts.input + parts.write + parts.read + parts.out;
+  return { usd, parts, fresh: c.fresh ? (parts.input + parts.write) / c.fresh : i / 1e6, read: r / 1e6 };
+}
+
+/** Epoch ms from an ISO time, epoch seconds or epoch ms. */
+const when = (v) => (/^\d+$/.test(String(v)) ? (Number(v) < 1e12 ? Number(v) * 1000 : Number(v)) : Date.parse(v));
+
+/** A provider's weekly limit as a reading `[at, percent 0–100, resets ms]`, or null: the account-wide window,
+ *  not a per-model one ("Weekly · Opus"). */
+export function weeklyReading(limits, now = Date.now()) {
+  const w = primary(limits).find((l) => l.bar !== false && durationOf(l) === 7 * 86_400 && !String(l.label).includes("·")
+    && Number.isFinite(l.percent) && Number.isFinite(Date.parse(l.resets_at ?? "")) && !isExpired(l, now));
+  return w ? [now, Math.round(w.percent * 1000) / 10, Date.parse(w.resets_at)] : null;
+}
+
+/** The kept readings with a new one added when it says something new, trimmed to eight days. The same list
+ *  (unchanged) when there's nothing to add, so the caller can skip writing it. */
+export function addReading(list, reading, now = Date.now()) {
+  const last = list?.[list.length - 1];
+  if (!reading || (last && last[1] === reading[1] && Math.abs(last[2] - reading[2]) < SAME_WINDOW)) return list;
+  return [...(list ?? []).filter((r) => r[0] >= now - 8 * DAY), reading];
+}
+
+/** Share of the weekly limit used on each day, from readings `[at, percent, resets]`: each rise over the
+ *  highest reading so far in its window counts on the day it was seen. A later window's first reading counts
+ *  in full (its reset was seen); a reading of an older window after it (a sub-agent's copy of old history) and
+ *  the very first reading (a baseline, nothing seen before it) count nothing. A day with no reading is null. */
+export function dailyShare(readings, days) {
+  const share = Object.fromEntries(days.map((d) => [d, null]));
+  let reset = null, high = 0;
+  for (const [at, pct, resets] of [...readings].sort((a, b) => a[0] - b[0])) {
+    const d = todayUtc(at);
+    let rise = 0;
+    if (reset === null) [reset, high] = [resets, pct];
+    else if (Math.abs(resets - reset) < SAME_WINDOW) {
+      rise = Math.max(0, pct - high);
+      high = Math.max(high, pct);
+    } else if (resets > reset) [rise, reset, high] = [pct, resets, pct];
+    else continue;
+    if (d in share) share[d] = (share[d] ?? 0) + rise;
+  }
+  return days.map((d) => share[d]);
+}
+
+/** Lines from `helpers/turns.sh` as sessions of model calls, prompts and weekly readings. A reply Claude wrote
+ *  as several lines (one per block) is one call: the largest numbers and every tool. */
+export function parseTurns(text) {
+  const sessions = new Map(), prompts = [], readings = [];
+  for (const line of String(text ?? "").split("\n")) {
+    const f = line.split("\t");
+    if (f[0] === "P" && f.length >= 3) {
+      const t = when(f[2]);
+      if (Number.isFinite(t)) prompts.push(t);
+    } else if (f[0] === "L" && f.length >= 4) {
+      const t = when(f[1]), pct = Number(f[2]), resets = when(f[3]);
+      if (Number.isFinite(t) && Number.isFinite(pct) && resets > 0) readings.push([t, pct, resets]);
+    } else if (f[0] === "T" && f.length >= 9) {
+      const [, session, id, time, model, fresh, read, out, project, tools = "", write, write1h, cost] = f;
+      const t = when(time);
+      if (!Number.isFinite(t)) continue;
+      const call = { t, model, fresh: Number(fresh) || 0, read: Number(read) || 0, out: Number(out) || 0, project,
+        tools: tools.split("\x1f").map((s) => s.trim()).filter(Boolean), agg: id === "*",
+        write: Number(write) || 0, write1h: Number(write1h) || 0, cost: Number(cost) || 0 };
+      const list = sessions.get(session) ?? [];
+      const same = id && id !== "*" ? list.find((c) => c.id === id) : null;
+      if (same) {
+        for (const k of ["fresh", "read", "out", "write", "write1h", "cost"]) same[k] = Math.max(same[k], call[k]);
+        same.tools.push(...call.tools);
+      } else list.push({ ...call, id });
+      sessions.set(session, list);
+    }
+  }
+  for (const list of sessions.values()) list.sort((a, b) => a.t - b.t);
+  return { sessions, prompts, readings };
+}
+
+/** A tool call as the popup names it: a command as typed, a file by its name. */
+export function toolName(tool) {
+  const [name, ...rest] = String(tool).split(" ");
+  const arg = rest.join(" ").trim();
+  if (!arg) return name;
+  // A path (the helper keeps its end) by its file name; anything else (a command, `F=/a/b/`) as typed.
+  const file = !/[\s=]/.test(arg) && arg.includes("/") && arg.replace(/\/+$/, "").split("/").pop();
+  return file ? `${name} ${file}` : arg.slice(0, 32);
+}
+
+/** The last seven days of one provider, for the popup, in USD at API prices (`callCost`): each day's cost,
+ *  tokens (input not read from cache, plus output), prompts and share of the weekly limit; what the money paid
+ *  for (fresh input, cache writes, cache reads, output); three costs to act on; and the costliest sessions.
+ *  - Long contexts: the cost of calls with over LONG_CONTEXT tokens of context.
+ *  - Tool output: what a tool's output cost as it came in (the call after the tool ran, at that call's fresh
+ *    price) plus every later call that read it again from cache, until the session ended or compacted (its
+ *    context fell by half). By tool.
+ *  - Cache misses: a call that sent more than half of the previous call's context again, uncached; what that
+ *    cost over reading it from cache. Idle when it came after the cache's lifetime, else rewritten (a
+ *    compaction, a model switch, edited context).
+ *  Calls with no price count as unpriced. Aggregated calls (Grok sums a prompt's calls) have no per-call
+ *  context: no misses or tool output for them. */
+export function insights(text, history = [], now = Date.now()) {
+  const { sessions, prompts, readings } = parseTurns(text);
+  const start = weekStartUtc(now);
+  const days = Array.from({ length: 7 }, (_, i) => todayUtc(start + i * DAY));
+  const byDay = Object.fromEntries(days.map((d) => [d, { tokens: 0, usd: 0, prompts: 0 }]));
+  for (const t of prompts) if (byDay[todayUtc(t)]) byDay[todayUtc(t)].prompts++;
+  let usd = 0, agg = false;
+  const parts = { input: 0, write: 0, read: 0, out: 0, recorded: 0 };
+  const unpriced = { calls: 0, tokens: 0 };
+  const long = { usd: 0, calls: 0 };
+  const miss = { usd: 0, idle: 0, rewritten: 0 };
+  const tools = new Map();
+  const costly = [];
+  for (const list of sessions.values()) {
+    const s = { project: "", day: "", turns: 0, tokens: 0, usd: 0, priced: false, input: 0, compactions: 0 };
+    let carried = [];
+    list.forEach((c, i) => {
+      const ctx = c.fresh + c.read;
+      const prev = i ? list[i - 1] : null;
+      const pctx = prev ? prev.fresh + prev.read : 0;
+      const counted = c.t >= start && c.t < start + WEEK;
+      const cost = callCost(c);
+      if (prev && !c.agg && pctx > 20_000 && ctx < pctx / 2) {
+        carried = [];
+        if (counted) s.compactions++;
+      }
+      if (counted) {
+        const day = byDay[todayUtc(c.t)];
+        day.tokens += c.fresh + c.out;
+        agg ||= c.agg;
+        if (cost) {
+          usd += cost.usd;
+          day.usd += cost.usd;
+          if (cost.parts) for (const k of ["input", "write", "read", "out"]) parts[k] += cost.parts[k];
+          else parts.recorded += cost.usd;
+          if (ctx > LONG_CONTEXT) [long.usd, long.calls] = [long.usd + cost.usd, long.calls + 1];
+          // Every tool output still in the context is read again by this call.
+          for (const x of carried) x.tool.usd += x.size * cost.read;
+          s.usd += cost.usd;
+          s.priced = true;
+        } else {
+          unpriced.calls++;
+          unpriced.tokens += ctx + c.out;
+        }
+        // The folder the session started in: Claude's `cwd` follows each `cd`, and the start is the shortest.
+        if (c.project && (!s.project || c.project.length < s.project.length)) s.project = c.project;
+        s.day = todayUtc(c.t);
+        s.turns++;
+        s.tokens += c.fresh + c.out;
+        s.input += ctx;
+      }
+      if (!prev || c.agg) return;
+      const added = Math.max(0, ctx - pctx);
+      const resent = c.fresh - added;
+      if (counted && resent > pctx / 2 && pctx > 2_000) {
+        if (cost?.parts) miss.usd += resent * (cost.fresh - cost.read);
+        if (c.t - prev.t > cacheLife(prev)) miss.idle++;
+        else miss.rewritten++;
+      }
+      const grown = ctx - pctx - prev.out;
+      if (prev.tools.length && grown > 0) {
+        const size = grown / prev.tools.length;
+        for (const t of prev.tools) {
+          const name = t.split(" ")[0];
+          const tool = tools.get(name) ?? { name, usd: 0 };
+          tools.set(name, tool);
+          if (counted && cost?.parts) tool.usd += size * cost.fresh;
+          carried.push({ tool, size });
+        }
+      }
+    });
+    if (s.turns) costly.push(s);
+  }
+  const shares = dailyShare([...history, ...readings], days);
+  const top = [...tools.values()].filter((x) => x.usd > 0).sort((a, b) => b.usd - a.usd);
+  return {
+    days: days.map((d, i) => ({ d, ...byDay[d], pct: shares[i] })),
+    usd, parts, unpriced, agg, long, miss,
+    tool: { usd: top.reduce((n, x) => n + x.usd, 0), top: top.slice(0, 3) },
+    sessions: costly.sort((a, b) => b.usd - a.usd || b.tokens - a.tokens).slice(0, 3).map((s) => ({
+      project: s.project.split("/").filter(Boolean).pop() ?? "", day: s.day, turns: s.turns, tokens: s.tokens,
+      usd: s.priced ? s.usd : null, context: Math.round(s.input / s.turns), compactions: s.compactions,
+    })),
+  };
+}
+
+/** "$93", "$4.8", "$0.33": by hand, since Herdr's runtime has no Intl. */
+export const money = (x) => `$${x >= 10 ? Math.round(x) : x >= 1 ? x.toFixed(1).replace(/\.0$/, "") : x.toFixed(2)}`;
+
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+/** "Tue": a UTC day's weekday, by hand (no Intl). */
+export const weekday = (d) => WEEKDAYS[new Date(`${d}T00:00:00Z`).getUTCDay()];
 
 // --- All -----------------------------------------------------------------------------------
 
