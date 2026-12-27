@@ -33,7 +33,7 @@ if [ -d "$APP" ]; then
   # Copied, not linked: Herdr won't load icons through a link that leaves its home.
   mkdir -p "$APP/mods/herdr-usage"
   cp "$DIR"/mods/herdr-usage/* "$APP/mods/herdr-usage/"
-  # Before 1.0 the mod read everything itself, through these.
+  # Before 0.1.0 the mod read everything itself, through these.
   rm -f "$APP/mods/herdr-usage/helpers/claude-usage.sh" "$APP/mods/herdr-usage/helpers/codex-limits.sh" "$APP/mods/herdr-usage/helpers/turns.sh"
   rmdir "$APP/mods/herdr-usage/helpers" 2>/dev/null || true
   echo "Installed the mod in $APP/mods/herdr-usage; switch layouts away and back to load it"
