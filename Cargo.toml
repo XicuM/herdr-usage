@@ -1,0 +1,20 @@
+[package]
+name = "herdr-usage"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.89"
+license = "GPL-3.0-or-later"
+description = "Quota left on each AI account your agents use, read from this machine's own sign-ins and transcripts"
+repository = "https://github.com/XicuM/herdr-usage"
+
+[dependencies]
+libc = "0.2"
+memchr = "2"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+ureq = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

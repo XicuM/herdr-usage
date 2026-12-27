@@ -1,329 +1,43 @@
 // herdr-usage: for each account the running agents use, the share of each quota left, in the
 // status bar ("Claude 5h 75% · 7d 19%"), and a popup with each limit, when it resets, and today's
-// tokens and prompts. As herdr-mobile showed them through herdr-bridge; this reads the same
-// sources itself. The logic is in usage.js.
+// tokens and prompts. The `herdr-usage` binary reads it all (and herdr-mobile asks the same one);
+// this draws it. How things are shown is in usage.js.
 //
 // Roles: no props, the status bar groups; { sheet: <provider> }, the popup a group opens, with a tab per
 // provider: the running ones, then dimmed, the other installed agents', read only when their tab is picked.
-// Shared state, so every copy and every restart sees one cache and one throttle per slow source:
-//   herdr-usage.v1          { [provider]: { at, usage, limitsAt } }
-//   herdr-usage.live.v1     { [source]: { at, value } }   (every online source, agy and amp: asked rarely)
+// Shared state, so every copy redraws from one place:
+//   herdr-usage.v1          { [provider]: { at, usage, limitsAt, failed, error? } }, as the binary gives it
 //   herdr-usage.reading.v1  { [provider]: startedAt }
 //   herdr-usage.ran.v1      { [provider]: when an agent of it was last seen running }, to order the tabs
-//   herdr-usage.history.v1  { [provider]: [[at, weekly percent, resets]] }, eight days, for the daily bars
-//   herdr-usage.insights.v1 { [provider]: { at, data } }, the popup's last seven days, read again after 5 min
+//   herdr-usage.insights.v1 { [provider]: { at, data } }, the popup's last seven days
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, appHome, knownAgents, exec, home, readTextFile, shared, setShared, settings, theme, openOverlay, props, checking, run as runCommand } from "herdr";
+import { agents, knownAgents, exec, shared, setShared, settings, theme, openOverlay, props, checking, run as runCommand } from "herdr";
 import * as u from "./usage.js";
 
 const KEY = "herdr-usage.v1";
-const LIVE = "herdr-usage.live.v2";
 const READING = "herdr-usage.reading.v1";
 const RAN = "herdr-usage.ran.v1";
-const HISTORY = "herdr-usage.history.v1";
 const INSIGHT = "herdr-usage.insights.v1";
 /** The last seven days are scanned again when the popup shows them and they're older than this. */
 const INSIGHT_TTL = 5 * 60_000;
-/** A read that started this long ago and never finished (the mod reloaded mid-read) no longer blocks. */
-const READ_TIMEOUT = 60_000;
-
-// Today's lines only, and of those only what's counted: a day of Claude transcripts is megabytes of tool output.
-const CLAUDE_LINES = `find "$1" -maxdepth 4 -type f -name '*.jsonl' -mmin -${u.RECENT_MINUTES} -exec grep -h -F -- "$2" {} + 2>/dev/null | grep -E '"type":"(user|assistant)"' | grep -v '"type":"tool_result"'`;
-// With its file name: a Codex session's tokens are its last total. Its limits may be from before today.
-const CODEX_LINES = `find "$1" -maxdepth 4 -type f -name '*.jsonl' -mmin -${u.RECENT_MINUTES} -exec grep -H -E '"(token_count|user_message|task_started|turn_context)"' {} + 2>/dev/null`;
-// $1 a folder, $2 the files' name, $3 what a line must hold.
-const LINES = `find "$1" -maxdepth 6 -type f -name "$2" -mmin -${u.RECENT_MINUTES} -exec grep -h -F -- "$3" {} + 2>/dev/null`;
-// Pi keeps its sessions for longer than a day: its messages carry their own timestamps, so read eight days.
-const PI_LINES = `find "$1" -maxdepth 6 -type f -name '*.jsonl' -mtime -8 -exec grep -h -F -- '"type":"message"' {} + 2>/dev/null`;
-// The newest of the given files, if written in the last 3 minutes (usage.rs's STALE): a tool no longer
-// running leaves its last numbers behind.
-const NEWEST = `f=$(ls -t -- "$@" 2>/dev/null | head -n 1); [ -n "$f" ] && [ -n "$(find "$f" -maxdepth 0 -type f -mmin -3)" ] && cat -- "$f"`;
+/** The slowest read: `agy` may take two minutes. One that started longer ago and never finished (the mod reloaded
+ *  mid-read) no longer blocks. */
+const READ_TIMEOUT = 140_000;
 
 // The provider of an agent: Herdr's `app` for it, else its program's key or name.
 const provider = (a) => [a?.app, a?.program?.key, a?.program?.name].map(u.providerOf).find(Boolean) ?? null;
-const read = (path) => readTextFile(path).catch(() => null);
-const H = (path) => `${home()}/${path}`;
-const run = (cmd, args, timeout = 20_000, cwd) => exec(cmd, args, { timeout, cwd }).then((r) => (r.code === 0 ? r.stdout : null)).catch(() => null);
-// A helper in this mod's installed copy, since a mod's own folder isn't its working directory.
-const runHelper = (name, args = [], timeout = 20_000) => run("sh", [`${appHome()}/mods/herdr-usage/helpers/${name}`, ...args], timeout);
-// sh's own exit code isn't the point here (grep finding nothing is 1): only what it printed.
-const lines = (script, args) => exec("sh", ["-c", script, "herdr-usage", ...args], { timeout: 20_000 })
-  .then((r) => r.stdout.split("\n").filter(Boolean)).catch(() => []);
-const env = async (name) => (await run("sh", ["-c", 'printf %s "$(printenv "$1")"', "herdr-usage", name])) || null;
-const getJson = async (url, headers) => {
-  try {
-    const r = await fetch(url, { headers });
-    return await r.json();
-  } catch {
-    return null;
-  }
-};
-const parseJson = (text) => {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return null;
-  }
-};
 
-/** Another tool's usage file for this provider, when one is fresh. */
-async function cached(p) {
-  const paths = u.CACHE_DIRS.flatMap((dir) => u.CACHE_NAMES[p].flatMap((n) => [H(`${dir}/${n}/usage.json`), H(`${dir}/${n}.json`)]));
-  return parseJson((await lines(NEWEST, paths)).join("\n"));
+// Where install.sh puts the binary, for a desktop app started without ~/.local/bin on its PATH.
+const FIND = 'p=$(command -v herdr-usage) || p=$HOME/.local/bin/herdr-usage; [ -x "$p" ] || exit 127; exec "$p" "$@"';
+/** The binary's answer to `args`, as JSON. It keeps its own cache and asks each slow source rarely. */
+async function ask(args, timeout) {
+  const r = await exec("sh", ["-c", FIND, "herdr-usage", ...args], { timeout });
+  if (r.code === 127) throw new Error("the herdr-usage program isn't installed");
+  if (r.code !== 0) throw new Error(String(r.stderr ?? "").trim() || `herdr-usage exited with ${r.code}`);
+  return JSON.parse(r.stdout);
 }
-
-/** A slow or rate-limited source's last answer, read again only after `ttl`. What it keeps is shared, and
- *  shared state persists and every mod can read it: parsed numbers only, never a token. */
-async function live(name, ttl, readIt) {
-  const e = shared(LIVE)?.[name];
-  if (e && Date.now() - e.at < ttl) return e.value;
-  // Stamped before asking: a request that never answers (fetch has no timeout) holds this source for one
-  // `ttl`, instead of piling up a new one every read.
-  setShared(LIVE, { ...shared(LIVE), [name]: { at: Date.now(), value: e?.value ?? null } });
-  const value = (await readIt()) || null;
-  setShared(LIVE, { ...shared(LIVE), [name]: { at: Date.now(), value } });
-  return value;
-}
-
-async function readClaude() {
-  const today = u.todayUtc();
-  // Anthropic answers about one read every two minutes: its last answer stands until then.
-  const l = await live("claude", u.CLAUDE_LIVE_TTL, async () => {
-    // The CLI's own sign-in and its get_usage reply: scoped per-model windows, and no token read here.
-    const cli = u.claudeCli(await runHelper("claude-usage.sh"));
-    if (cli?.limits.length) return cli;
-    const login = u.claudeLogin(await read(H(".claude/.credentials.json")));
-    const resp = login && await getJson("https://api.anthropic.com/api/oauth/usage", {
-      Authorization: `Bearer ${login.token}`,
-      "anthropic-beta": "oauth-2025-04-20",
-      Accept: "application/json",
-    });
-    // Null when it refused: the cached limits stand. Extra usage after the windows, when it's on.
-    const limits = u.claudeLimits(resp);
-    return { plan: login?.plan ?? null, limits: limits && [...limits, ...[u.claudeExtra(resp)].filter(Boolean)], reset: u.claudeReset(resp) };
-  });
-  const c = l?.limits ? null : u.claudeCache(await cached("claude"));
-  const s = u.claudeStats(await lines(CLAUDE_LINES, [H(".claude/projects"), today]), today);
-  return u.usage({ plan: l?.plan ?? c?.plan, model: s.model, limits: l?.limits ?? c?.limits ?? [], tokens: s.tokens, prompts: s.prompts, reset: l?.reset });
-}
-
-async function readCodex() {
-  const entries = (await lines(CODEX_LINES, [H(".codex/sessions")])).flatMap((l) => {
-    const i = l.indexOf(":{");
-    return i < 0 ? [] : [{ file: l.slice(0, i), line: l.slice(i + 1) }];
-  });
-  const s = u.codexStats(entries, u.todayUtc());
-  // Its windows as the usage endpoint gives them now, else as its logs last recorded them.
-  const l = await live("codex", u.NET_TTL, async () => {
-    // The CLI's own sign-in and app-server RPC: per-model window groups, and no token read here.
-    const cli = u.codexRpc(await runHelper("codex-limits.sh"));
-    if (cli) return cli;
-    const login = u.codexLogin(await read(H(".codex/auth.json")));
-    return login && u.codexLive(await getJson("https://chatgpt.com/backend-api/wham/usage", {
-      Authorization: `Bearer ${login.token}`,
-      "ChatGPT-Account-Id": login.account,
-      "User-Agent": "codex_cli_rs",
-      Accept: "application/json",
-    }));
-  });
-  let plan = l?.plan ?? null;
-  let limits = u.codexLimits(l?.windows ?? s.logLimits ?? {});
-  if (!limits.length) {
-    const c = u.codexCache(await cached("codex"));
-    plan = plan ?? c?.plan ?? null;
-    limits = c?.limits ?? [];
-  }
-  const credits = u.codexCredits(l?.credits ?? s.logCredits);
-  if (credits) limits = [...limits, credits];
-  return u.usage({ plan, model: s.model, limits, tokens: s.tokens, prompts: s.prompts, reset: l?.reset });
-}
-
-async function readAntigravity() {
-  const today = u.todayUtc();
-  const s = u.antigravityStats(
-    await lines(LINES, [H(".gemini/antigravity-cli/brain"), "transcript.jsonl", today]),
-    await lines(LINES, [H(".gemini/tmp"), "*.jsonl", today]),
-    today,
-  );
-  // `agy` starts every MCP server it's configured with: hundreds of MB and seconds of CPU. From `/`, so no
-  // project's MCP servers or instructions load with it.
-  let limits = await live("agy", u.AGY_LIVE_TTL, async () =>
-    u.antigravityProbe(parseJson(await run("agy", ["-p", "/usage", "--output-format", "json"], 120_000, "/"))));
-  if (!limits?.length) limits = (await cached("antigravity"))?.limits ?? [];
-  limits = u.tagPrimary(limits);
-  if (!s.tokens && !s.prompts && !limits.length) return null;
-  return u.usage({ plan: s.model ?? "Gemini 3.7 Flash", limits, tokens: s.tokens, prompts: s.prompts });
-}
-
-async function readGrok() {
-  const today = u.todayUtc();
-  const s = u.grokStats(await lines(LINES, [H(".grok/sessions"), "updates.jsonl", "turn_completed"]), today);
-  const billing = await live("grok", u.NET_TTL, async () => {
-    const login = u.grokLogin(await read(H(".grok/auth.json")));
-    return login && u.grokBilling(await getJson("https://cli-chat-proxy.grok.com/v1/billing?format=credits", {
-      Authorization: `Bearer ${login.key}`,
-      "x-xai-token-auth": "xai-grok-cli",
-      "x-userid": login.userId,
-    }));
-  });
-  let plan = billing?.plan ?? u.grokTier(await read(H(".grok/settings_cache.json")));
-  let limits = billing?.limits ?? [];
-  if (!limits.length) {
-    const c = u.grokCache(await cached("grok"));
-    plan = plan ?? c?.plan ?? null;
-    limits = c?.limits ?? [];
-  }
-  if (!s.tokens && !s.prompts && !limits.length && !plan && !s.model) return null;
-  return u.usage({ plan: plan ?? s.model ?? "Grok", limits, tokens: s.tokens, prompts: s.prompts });
-}
-
-async function readOpencode() {
-  const db = H(".local/share/opencode/opencode.db");
-  let limits = await live("opencode", u.NET_TTL, async () => {
-    // Read-only: sqlite3 would otherwise create an empty database where OpenCode has none.
-    const authPath = await env("HERDR_USAGE_OPENCODE_GO_AUTH");
-    const key = (await env("HERDR_USAGE_OPENCODE_GO_KEY")) || u.opencodeKey(
-      await run("sqlite3", ["-readonly", db, "select value from credential where integration_id='opencode-go' and active=1 limit 1;"]),
-      ...(authPath ? [await read(authPath)] : []),
-      await read(H(".local/share/opencode/auth.json")),
-      await read(H(".config/opencode/auth.json")),
-      await read(H(".pi/agent/auth.json")),
-    );
-    // Cloudflare (error 1010) rejects a request without a User-Agent, which is what Herdr's fetch sends.
-    const headers = { Authorization: `Bearer ${key}`, "User-Agent": "opencode/1.0" };
-    const org = await env("HERDR_USAGE_OPENCODE_GO_ORG");
-    if (org) headers["x-opencode-org-id"] = org;
-    return key && u.opencodeLimits((await getJson("https://opencode.ai/zen/go/v1/usage", headers))?.usage);
-  }) ?? [];
-  // ai-usagebar keeps this same reply, under `response`, for its own display.
-  if (!limits.length) {
-    const c = await cached("opencode");
-    limits = u.opencodeLimits(c?.response?.usage ?? c?.usage);
-  }
-  // Today's and the week's prompts, tokens and cost, read-only. During a v1→v2 migration both stores can hold
-  // the same rows: prefer v2's sessions and exclude their v1 copies, so nothing is counted twice. v1's
-  // compaction requests and synthetic continuations aren't the person's prompts.
-  const todayStart = Date.parse(`${u.todayUtc()}T00:00:00Z`);
-  const weekStart = u.weekStartUtc();
-  const tokens = (j) => `coalesce(json_extract(${j},'$.tokens.input'),0)+coalesce(json_extract(${j},'$.tokens.output'),0)+coalesce(json_extract(${j},'$.tokens.reasoning'),0)+coalesce(json_extract(${j},'$.tokens.cache.write'),0)`;
-  const tables = (await run("sqlite3", ["-readonly", db, "select name from sqlite_master where type='table';"])) ?? "";
-  const has = (name) => tables.split("\n").includes(name);
-  const hasV2 = has("session_message"), hasV1 = has("message"), hasPart = has("part");
-  const v2 = hasV2 && await run("sqlite3", ["-readonly", db, `select
-    coalesce(sum(case when time_created >= ${todayStart} and type='user' then 1 else 0 end),0),
-    coalesce(sum(case when time_created >= ${todayStart} and type='assistant' then ${tokens("data")} else 0 end),0),
-    coalesce(sum(case when time_created >= ${todayStart} and type='assistant' then json_extract(data,'$.cost') else 0 end),0),
-    coalesce(sum(case when type='user' then 1 else 0 end),0),
-    coalesce(sum(case when type='assistant' then ${tokens("data")} else 0 end),0),
-    coalesce(sum(case when type='assistant' then json_extract(data,'$.cost') else 0 end),0)
-    from session_message where time_created >= ${weekStart};`]);
-  const skip = [
-    ...(hasV2 ? [`and not exists (select 1 from session_message sm where sm.session_id = m.session_id and sm.time_created >= ${weekStart})`] : []),
-    ...(hasPart ? [
-      `and not exists (select 1 from part p where p.session_id = m.session_id and p.message_id = m.id and json_valid(p.data) and json_extract(p.data,'$.type') = 'compaction')`,
-      `and (not exists (select 1 from part p where p.session_id = m.session_id and p.message_id = m.id and json_valid(p.data) and coalesce(json_extract(p.data,'$.synthetic'),0) = 1)
-        or exists (select 1 from part p where p.session_id = m.session_id and p.message_id = m.id and json_valid(p.data) and json_extract(p.data,'$.type') in ('text','file') and coalesce(json_extract(p.data,'$.synthetic'),0) = 0 and coalesce(json_extract(p.data,'$.ignored'),0) = 0))`,
-    ] : []),
-  ].join("\n    ");
-  const v1 = hasV1 && await run("sqlite3", ["-readonly", db, `select
-    coalesce(sum(case when m.time_created >= ${todayStart} and json_extract(m.data,'$.role')='user' then 1 else 0 end),0),
-    coalesce(sum(case when m.time_created >= ${todayStart} and json_extract(m.data,'$.role')='assistant' then ${tokens("m.data")} else 0 end),0),
-    coalesce(sum(case when m.time_created >= ${todayStart} and json_extract(m.data,'$.role')='assistant' then json_extract(m.data,'$.cost') else 0 end),0),
-    coalesce(sum(case when json_extract(m.data,'$.role')='user' then 1 else 0 end),0),
-    coalesce(sum(case when json_extract(m.data,'$.role')='assistant' then ${tokens("m.data")} else 0 end),0),
-    coalesce(sum(case when json_extract(m.data,'$.role')='assistant' then json_extract(m.data,'$.cost') else 0 end),0)
-    from message m where m.time_created >= ${weekStart}
-    ${skip};`]);
-  const s = u.opencodeStats(v2 || null, v1 || null);
-  if (!limits.length && !s.prompts && !s.tokens) return null;
-  return u.usage({ plan: limits.length ? "OpenCode Go" : "OpenCode", limits, tokens: s.tokens, prompts: s.prompts,
-    cost: s.cost, week: s.week_cost, week_tokens: s.week_tokens, week_prompts: s.week_prompts, spend: !limits.length });
-}
-
-async function readCopilot() {
-  let { plan, limits } = (await live("copilot", u.NET_TTL, async () => {
-    const token = u.copilotToken(
-      await read(H(".config/github-copilot/hosts.json")),
-      await read(H(".config/gh/hosts.yml")),
-      await run("gh", ["auth", "token"]),
-      await env("GITHUB_TOKEN"),
-    );
-    // Its plan and quotas, as the Copilot extension reads them.
-    const ask = (scheme) => getJson("https://api.github.com/copilot_internal/user", {
-      Authorization: `${scheme} ${token}`,
-      Accept: "application/json",
-      "Editor-Version": "vscode/1.90.0",
-      "User-Agent": "GitHubCopilot/1.190.0",
-    }).then(u.copilotUser);
-    return token && ((await ask("token")) ?? (await ask("Bearer")));
-  })) ?? { plan: null, limits: [] };
-  if (!plan) ({ plan, limits } = u.genericCache(await cached("copilot"), "sku") ?? { plan, limits });
-  limits = u.noSessionToken(limits);
-  return plan || limits.length ? u.usage({ plan: plan ?? "Copilot", limits }) : null;
-}
-
-async function readCursor() {
-  let { plan, limits } = (await live("cursor", u.NET_TTL, async () => {
-    const token = u.cursorToken(await read(H(".cursor/auth.json")), await read(H(".cursor/credentials.json")));
-    const auth = { Authorization: `Bearer ${token}` };
-    return token && u.cursorParse((await getJson("https://authenticator.cursor.sh/api/usage", auth)) ?? (await getJson("https://api2.cursor.sh/auth/stripe", auth)));
-  })) ?? { plan: null, limits: [] };
-  if (!limits.length && !plan) ({ plan, limits } = u.genericCache(await cached("cursor"), "membershipType") ?? { plan, limits });
-  return plan || limits.length ? u.usage({ plan: plan ?? "Cursor", limits }) : null;
-}
-
-/** An API key from its key file, else the app's environment. A JSON file without a key is none. */
-async function apiKey(paths, name) {
-  for (const path of paths) {
-    const text = await read(H(path));
-    if (text != null) return u.keyFrom(text);
-  }
-  return env(name);
-}
-
-async function readOpenrouter() {
-  let r = await live("openrouter", u.NET_TTL, async () => {
-    const key = await apiKey([".config/openrouter/key.txt", ".openrouter/auth.json"], "OPENROUTER_API_KEY");
-    const auth = { Authorization: `Bearer ${key}` };
-    return key && u.openrouterParse(await getJson("https://openrouter.ai/api/v1/auth/key", auth), await getJson("https://openrouter.ai/api/v1/credits", auth));
-  });
-  if (!r) r = u.genericCache(await cached("openrouter"));
-  return r && (r.plan || r.limits.length) ? u.usage({ plan: r.plan ?? "OpenRouter", limits: r.limits, cost: r.cost, week: r.week, month: r.month }) : null;
-}
-
-async function readDeepseek() {
-  let r = await live("deepseek", u.NET_TTL, async () => {
-    const key = await apiKey([".config/deepseek/key.txt", ".deepseek/auth.json"], "DEEPSEEK_API_KEY");
-    return key && u.deepseekParse(await getJson("https://api.deepseek.com/user/balance", { Authorization: `Bearer ${key}` }));
-  });
-  if (!r) r = u.genericCache(await cached("deepseek"));
-  return r && (r.plan || r.limits.length) ? u.usage({ plan: r.plan ?? "DeepSeek", limits: r.limits }) : null;
-}
-
-// Amp's credit balances and today's tokens (UTC, as the other agents' days are), from `amp usage`.
-async function readAmp() {
-  return live("amp", u.AMP_LIVE_TTL, async () => {
-    const day = new Date(`${u.todayUtc()}T00:00:00Z`);
-    const next = new Date(day.getTime() + 86_400_000);
-    const out = await run("amp", ["usage", "--start", day.toISOString().replace(/\.\d{3}Z$/, "Z"), "--end", next.toISOString().replace(/\.\d{3}Z$/, "Z")], 60_000);
-    return u.ampParse(out);
-  });
-}
-
-// Pi has no limits: today's and the week's tokens from its session files, which hold only numbers here.
-async function readPi() {
-  const s = u.piStats(await lines(PI_LINES, [H(".pi/agent/sessions")]), u.todayUtc(), u.weekStartUtc());
-  if (!s.today_tokens && !s.today_prompts && !s.week_tokens) return null;
-  return u.usage({ plan: "Pi", limits: [], tokens: s.today_tokens, prompts: s.today_prompts,
-    week_tokens: s.week_tokens, week_prompts: s.week_prompts, spend: true });
-}
-
-const READERS = {
-  claude: readClaude, codex: readCodex, antigravity: readAntigravity, grok: readGrok, opencode: readOpencode,
-  copilot: readCopilot, cursor: readCursor, openrouter: readOpenrouter, deepseek: readDeepseek, pi: readPi, amp: readAmp,
-};
 
 // The agent's icon from the app's program table: a one-color glyph or a picture.
 function icon(p, size, color) {
@@ -443,29 +157,20 @@ export default class Usage extends View {
     if (now - (shared(READING)?.[p] ?? 0) < READ_TIMEOUT) return;
     setShared(READING, { ...shared(READING), [p]: now });
     cx.spawn(async () => {
-      let fresh = null, error = null;
+      let entry;
       try {
-        fresh = await READERS[p]();
+        entry = (await ask(["read", p, "--json"], READ_TIMEOUT))[p];
       } catch (e) {
-        error = String(e);
-        console.log(`herdr-usage: ${p}: ${e}`);
+        // The last good numbers stay, dimmed.
+        entry = { usage: null, limitsAt: null, ...shared(KEY)?.[p], at: Date.now(), failed: true, error: e?.message ?? String(e) };
+        console.log(`herdr-usage: ${p}: ${entry.error}`);
       }
-      const all = shared(KEY) ?? {};
-      const merged = u.merge(all[p], fresh);
-      // A read that returns no limits while the last one had them is a failure too: the old ones stay, dimmed.
-      const failed = !fresh || (!fresh.spend && !fresh.limits?.length && Boolean(all[p]?.limitsAt));
-      const entry = { ...merged, failed, ...(error && { error }) };
-      setShared(KEY, { ...all, [p]: entry });
-      // The weekly share as it stands, kept for the popup's daily bars when it says something new.
-      const history = shared(HISTORY) ?? {};
-      const kept = u.addReading(history[p], u.weeklyReading(fresh?.limits));
-      if (kept !== history[p]) setShared(HISTORY, { ...history, [p]: kept });
+      setShared(KEY, { ...shared(KEY), [p]: entry });
       setShared(READING, { ...shared(READING), [p]: 0 });
     });
   }
 
-  // A provider's last seven days from its transcripts (helpers/turns.sh), when they're over INSIGHT_TTL old. One
-  // scan at a time: a week of Claude transcripts is about a second of awk.
+  // A provider's last seven days from its transcripts, when they're over INSIGHT_TTL old. One scan at a time.
   scan(p, cx) {
     if (!u.INSIGHTS.includes(p) || this.scanning) return;
     if (Date.now() - (shared(INSIGHT)?.[p]?.at ?? 0) < INSIGHT_TTL) return;
@@ -473,8 +178,7 @@ export default class Usage extends View {
     cx.spawn(async () => {
       let data = null;
       try {
-        const text = await runHelper("turns.sh", [p], 60_000);
-        data = text == null ? null : u.insights(text, shared(HISTORY)?.[p] ?? []);
+        data = (await ask(["insights", p], 60_000)).data;
       } catch (e) {
         console.log(`herdr-usage: insights ${p}: ${e}`);
       }
@@ -618,7 +322,7 @@ export default class Usage extends View {
     const info = u.INSIGHTS.includes(p) ? []
       : [today.length ? `Today: ${today.join(" · ")}` : null, week.length ? `7 days: ${week.join(" · ")}` : null].filter(Boolean);
     const age = entry?.failed && entry.limitsAt ? u.ago(entry.limitsAt) : entry?.at ? u.ago(entry.at) : null;
-    const state = entry?.failed ? `last good reading ${age}` : age ? `updated ${age}` : null;
+    const state = us && entry.error ? entry.error : entry?.failed ? `last good reading ${age}` : age ? `updated ${age}` : null;
     const tab = tabs.find((x) => x.p === p);
     const tabRow = (row) => h_flex().gap(2).flex_none().children(row.map((x) => h_flex()
       .id(`tab-${x.p}`)
